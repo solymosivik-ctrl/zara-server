@@ -1,5 +1,4 @@
-﻿import { Router, type IRouter, type Request } from "express";
-import { ReplitConnectors } from "@replit/connectors-sdk";
+import { Router, type IRouter, type Request } from "express";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -14,7 +13,6 @@ import {
 } from "./weather-provider";
 
 const router: IRouter = Router();
-const connectors = new ReplitConnectors();
 
 type ChatMessage = {
   role: "user" | "assistant";
@@ -891,50 +889,30 @@ router.post("/zara/speak", async (req, res) => {
     return;
   }
 
-  // Remove emojis and non-speech UI symbols before TTS generation
   text = text
     .replace(/[\u{1F600}-\u{1F64F}\u{1F300}-\u{1F5FF}\u{1F680}-\u{1F6FF}\u{1F700}-\u{1F77F}\u{1F780}-\u{1F7FF}\u{1F800}-\u{1F8FF}\u{1F900}-\u{1F9FF}\u{1FA00}-\u{1FA6F}\u{1FA70}-\u{1FAFF}\u{2600}-\u{27BF}\u{2300}-\u{23FF}]/gu, "")
     .replace(/[*#_~`>|]/g, "")
     .replace(/\s+/g, " ")
     .trim();
 
-  if (!text) {
-    text = "Rendben.";
-  }
+  if (!text) text = "Rendben.";
 
   const language = (req.body && typeof req.body === "object" && req.body.language === "en") ? "en" : "hu";
+  const voiceId = process.env["ELEVENLABS_VOICE_ID"]?.trim();
+  const elevenLabsApiKey = process.env["ELEVENLABS_API_KEY"]?.trim();
 
-  // 1. Primary Zara Reference Voice (Edge TTS Neural Noemi - exact match to zara_voice.mp3)
-  const edgeTtsAudio = await requestEdgeTtsSpeech(text, "hu-HU-NoemiNeural");
-  if (edgeTtsAudio && edgeTtsAudio.length >= 256) {
-    res.json({ audioBase64: edgeTtsAudio.toString("base64"), mimeType: "audio/mpeg" });
-    return;
-  }
-
-  // 2. Secondary Fallback (OpenAI Speech API)
-  const openAiAudio = await requestOpenAiSpeech(text, language);
-  if (openAiAudio && openAiAudio.length >= 256) {
-    res.json({ audioBase64: openAiAudio.toString("base64"), mimeType: "audio/mpeg" });
-    return;
-  }
-
-  // 3. Guaranteed High Quality Fallback (Google Speech API)
-  const googleAudio = await requestGoogleTtsSpeech(text, language);
-  if (googleAudio && googleAudio.length >= 256) {
-    res.json({ audioBase64: googleAudio.toString("base64"), mimeType: "audio/mpeg" });
-    return;
-  }
-
-  // 3. Tertiary Fallback (ElevenLabs if voiceId configured)
-  const voiceId = process.env["ELEVENLABS_VOICE_ID"];
-  if (voiceId) {
+  // Primary voice: ElevenLabs Zara voice configured in Render.
+  if (voiceId && elevenLabsApiKey) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 45_000);
     try {
-      const response = await connectors.proxy(
-        "elevenlabs",
-        `/v1/text-to-speech/${encodeURIComponent(voiceId)}?output_format=mp3_44100_128`,
+      req.log.info({ provider: "elevenlabs", voiceId, model: "eleven_v3" }, "Zara voice selection");
+      const response = await fetch(
+        `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}?output_format=mp3_44100_128`,
         {
           method: "POST",
           headers: {
+            "xi-api-key": elevenLabsApiKey,
             "Content-Type": "application/json",
             Accept: "audio/mpeg",
           },
@@ -950,19 +928,50 @@ router.post("/zara/speak", async (req, res) => {
               use_speaker_boost: true,
             },
           }),
+          signal: controller.signal,
         },
       );
 
       if (response.ok) {
         const audio = Buffer.from(await response.arrayBuffer());
         if (audio.length >= 256) {
+          req.log.info({ provider: "elevenlabs", voiceId, bytes: audio.length }, "Zara speech generated successfully");
           res.json({ audioBase64: audio.toString("base64"), mimeType: "audio/mpeg" });
           return;
         }
+        req.log.warn({ provider: "elevenlabs", voiceId }, "ElevenLabs returned an empty audio response");
+      } else {
+        const errorBody = await response.text();
+        req.log.warn({ status: response.status, providerMessage: errorBody.slice(0, 500), voiceId }, "ElevenLabs speech request failed");
       }
     } catch (error) {
-      req.log.warn({ err: error }, "ElevenLabs speech request errored");
+      req.log.warn({ err: error, voiceId }, "ElevenLabs speech request errored");
+    } finally {
+      clearTimeout(timeout);
     }
+  } else {
+    req.log.warn({ hasVoiceId: Boolean(voiceId), hasApiKey: Boolean(elevenLabsApiKey) }, "ElevenLabs is not configured; using fallback voice");
+  }
+
+  // Fallback 1: Edge TTS Neural Noemi.
+  const edgeTtsAudio = await requestEdgeTtsSpeech(text, "hu-HU-NoemiNeural");
+  if (edgeTtsAudio && edgeTtsAudio.length >= 256) {
+    res.json({ audioBase64: edgeTtsAudio.toString("base64"), mimeType: "audio/mpeg" });
+    return;
+  }
+
+  // Fallback 2: OpenAI Speech API.
+  const openAiAudio = await requestOpenAiSpeech(text, language);
+  if (openAiAudio && openAiAudio.length >= 256) {
+    res.json({ audioBase64: openAiAudio.toString("base64"), mimeType: "audio/mpeg" });
+    return;
+  }
+
+  // Fallback 3: Google TTS.
+  const googleAudio = await requestGoogleTtsSpeech(text, language);
+  if (googleAudio && googleAudio.length >= 256) {
+    res.json({ audioBase64: googleAudio.toString("base64"), mimeType: "audio/mpeg" });
+    return;
   }
 
   res.status(502).json({ message: "Zara could not generate speech." });
@@ -1122,7 +1131,6 @@ router.post("/zara/repair", async (req, res) => {
 });
 
 export default router;
-
 
 
 
