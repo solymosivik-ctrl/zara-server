@@ -898,6 +898,10 @@ router.post("/zara/speak", async (req, res) => {
   if (!text) text = "Rendben.";
 
   const language = (req.body && typeof req.body === "object" && req.body.language === "en") ? "en" : "hu";
+  if (language === "hu") {
+    const { normalizeHungarianNumbers } = await import("../voice/hungarian-numbers");
+    text = normalizeHungarianNumbers(text);
+  }
   const voiceId = process.env["ELEVENLABS_VOICE_ID"]?.trim();
   const elevenLabsApiKey = process.env["ELEVENLABS_API_KEY"]?.trim();
 
